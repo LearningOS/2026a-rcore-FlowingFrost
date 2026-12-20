@@ -9,7 +9,21 @@ pub struct TaskManager {
     ready_queue: VecDeque<Arc<TaskControlBlock>>,
 }
 
-/// A simple FIFO scheduler.
+/// Large numerator used to convert a priority into a stride pass.
+///
+/// On a 64-bit counter, this keeps integer-rounding differences tiny while
+/// leaving ample room before the counter wraps.
+pub const BIG_STRIDE: usize = 1 << 20;
+
+/// Compare two stride values using modular (wrap-around-safe) ordering.
+///
+/// All active strides are kept within less than half of the counter space, so
+/// the wrapped difference cast to a signed integer tells which one is earlier.
+fn stride_precedes(a: usize, b: usize) -> bool {
+    (a.wrapping_sub(b) as isize) < 0
+}
+
+/// Stride scheduling over the ready queue.
 impl TaskManager {
     ///Creat an empty TaskManager
     pub fn new() -> Self {
@@ -21,9 +35,30 @@ impl TaskManager {
     pub fn add(&mut self, task: Arc<TaskControlBlock>) {
         self.ready_queue.push_back(task);
     }
-    /// Take a process out of the ready queue
+    /// Take the runnable process with the smallest stride out of the queue.
+    ///
+    /// The selected process advances its own stride by
+    /// `BIG_STRIDE / priority` before it is dispatched.
     pub fn fetch(&mut self) -> Option<Arc<TaskControlBlock>> {
-        self.ready_queue.pop_front()
+        if self.ready_queue.is_empty() {
+            return None;
+        }
+        let mut best = 0;
+        let mut best_stride = self.ready_queue[0].inner_exclusive_access().stride;
+        for i in 1..self.ready_queue.len() {
+            let stride = self.ready_queue[i].inner_exclusive_access().stride;
+            if stride_precedes(stride, best_stride) {
+                best = i;
+                best_stride = stride;
+            }
+        }
+        let task = self.ready_queue.remove(best)?;
+        {
+            let mut inner = task.inner_exclusive_access();
+            let pass = (BIG_STRIDE / inner.priority as usize).max(1);
+            inner.stride = inner.stride.wrapping_add(pass);
+        }
+        Some(task)
     }
 }
 

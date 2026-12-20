@@ -271,6 +271,111 @@ impl MemorySet {
         self.areas.clear();
     }
 
+    /// Add a new anonymous mapping covering `[start, end)`.
+    ///
+    /// The caller validates alignment and permissions. An empty range is a
+    /// successful no-op; a range overlapping any existing area is rejected.
+    pub fn mmap(&mut self, start: VirtAddr, end: VirtAddr, permission: MapPermission) -> bool {
+        if end < start {
+            return false;
+        }
+        if end == start {
+            return true;
+        }
+        let start_vpn = start.floor();
+        let end_vpn = end.ceil();
+        let overlaps = self.areas.iter().any(|area| {
+            start_vpn < area.vpn_range.get_end() && area.vpn_range.get_start() < end_vpn
+        });
+        if overlaps {
+            return false;
+        }
+        self.push(
+            MapArea::new(start, end, MapType::Framed, permission),
+            None,
+        );
+        true
+    }
+
+    /// Remove the mappings covering `[start, end)`.
+    ///
+    /// The whole range is checked before anything is changed, so an invalid
+    /// request leaves the address space untouched. Areas overlapping the range
+    /// are unmapped page by page; partially covered areas are shrunk or split.
+    pub fn munmap(&mut self, start: VirtAddr, end: VirtAddr) -> bool {
+        if end < start {
+            return false;
+        }
+        if end == start {
+            return true;
+        }
+        let start_vpn = start.floor();
+        let end_vpn = end.ceil();
+
+        // Verify that every page in the half-open range is mapped.
+        let mut cursor = start_vpn;
+        while cursor < end_vpn {
+            let reach = self
+                .areas
+                .iter()
+                .filter(|area| {
+                    area.vpn_range.get_start() <= cursor && cursor < area.vpn_range.get_end()
+                })
+                .map(|area| area.vpn_range.get_end())
+                .max();
+            match reach {
+                Some(next) => cursor = next,
+                None => return false,
+            }
+        }
+
+        let old_areas = core::mem::take(&mut self.areas);
+        let mut new_areas = Vec::with_capacity(old_areas.len() + 1);
+        for mut area in old_areas {
+            let area_start = area.vpn_range.get_start();
+            let area_end = area.vpn_range.get_end();
+            if area_end <= start_vpn || end_vpn <= area_start {
+                new_areas.push(area);
+                continue;
+            }
+            let cut_start = if area_start < start_vpn {
+                start_vpn
+            } else {
+                area_start
+            };
+            let cut_end = if area_end < end_vpn { area_end } else { end_vpn };
+
+            for vpn in VPNRange::new(cut_start, cut_end) {
+                area.unmap_one(&mut self.page_table, vpn);
+            }
+
+            if cut_start == area_start && cut_end == area_end {
+                // The whole area was unmapped.
+                continue;
+            } else if cut_start == area_start {
+                area.vpn_range = VPNRange::new(cut_end, area_end);
+                new_areas.push(area);
+            } else if cut_end == area_end {
+                area.vpn_range = VPNRange::new(area_start, cut_start);
+                new_areas.push(area);
+            } else {
+                // An interior hole: keep both remaining pieces.
+                let right_frames = area.data_frames.split_off(&cut_end);
+                area.vpn_range = VPNRange::new(area_start, cut_start);
+                let right = MapArea {
+                    vpn_range: VPNRange::new(cut_end, area_end),
+                    data_frames: right_frames,
+                    map_type: area.map_type,
+                    map_perm: area.map_perm,
+                };
+                new_areas.push(area);
+                new_areas.push(right);
+            }
+        }
+        self.areas = new_areas;
+        true
+    }
+
     /// shrink the area to new_end
     #[allow(unused)]
     pub fn shrink_to(&mut self, start: VirtAddr, new_end: VirtAddr) -> bool {
