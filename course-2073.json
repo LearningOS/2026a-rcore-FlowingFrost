@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "courseId": 2073,
+  "repository": "LearningOS/2026a-rcore-FlowingFrost",
+  "user": "FlowingFrost",
+  "totalScore": 500,
+  "chapters": {
+    "ch3": {
+      "points": "7/7",
+      "score": 100,
+      "commit": "3cdffa107102decb8e8723d7d5b7ef8bf7ba6b6a"
+    }
+  },
+  "score": 100,
+  "upload": {
+    "status": "pending",
+    "runId": "50622476289",
+    "runAttempt": "1"
+  }
+}
