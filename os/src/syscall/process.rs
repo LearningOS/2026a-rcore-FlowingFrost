@@ -1,6 +1,8 @@
 //! Process management syscalls
 use crate::{
-    task::{exit_current_and_run_next, suspend_current_and_run_next},
+    task::{
+        current_syscall_count, exit_current_and_run_next, suspend_current_and_run_next,
+    },
     timer::get_time_us,
 };
 
@@ -38,8 +40,29 @@ pub fn sys_get_time(ts: *mut TimeVal, _tz: usize) -> isize {
     0
 }
 
-// TODO: implement the syscall
-pub fn sys_trace(_trace_request: usize, _id: usize, _data: usize) -> isize {
+/// Inspect or modify a byte of the current task, or query its syscall counts.
+///
+/// `trace_request`: 0 = read byte at `id`, 1 = write `data as u8` at `id`,
+/// 2 = return the number of dispatches of syscall `id` by this task.
+pub fn sys_trace(trace_request: usize, id: usize, data: usize) -> isize {
     trace!("kernel: sys_trace");
-    -1
+    match trace_request {
+        0 => {
+            if id == 0 {
+                return -1;
+            }
+            unsafe { (id as *const u8).read_volatile() as isize }
+        }
+        1 => {
+            if id == 0 {
+                return -1;
+            }
+            unsafe {
+                (id as *mut u8).write_volatile(data as u8);
+            }
+            0
+        }
+        2 => current_syscall_count(id) as isize,
+        _ => -1,
+    }
 }

@@ -29,6 +29,9 @@ use process::*;
 
 /// handle syscall exception with `syscall_id` and other arguments
 pub fn syscall(syscall_id: usize, args: [usize; 3]) -> isize {
+    // A syscall is counted when it enters the dispatcher, before its handler
+    // runs. Therefore a `sys_trace` query also counts the query itself.
+    crate::task::record_syscall(syscall_id);
     match syscall_id {
         SYSCALL_WRITE => sys_write(args[0], args[1] as *const u8, args[2]),
         SYSCALL_EXIT => sys_exit(args[0] as i32),

@@ -19,7 +19,7 @@ use crate::loader::{get_num_app, init_app_cx};
 use crate::sync::UPSafeCell;
 use lazy_static::*;
 use switch::__switch;
-pub use task::{TaskControlBlock, TaskStatus};
+pub use task::{TaskControlBlock, TaskStatus, SYSCALL_COUNT_CAP};
 
 pub use context::TaskContext;
 
@@ -54,6 +54,7 @@ lazy_static! {
         let mut tasks = [TaskControlBlock {
             task_cx: TaskContext::zero_init(),
             task_status: TaskStatus::UnInit,
+            syscall_counts: [(0, 0); SYSCALL_COUNT_CAP],
         }; MAX_APP_NUM];
         for (i, task) in tasks.iter_mut().enumerate() {
             task.task_cx = TaskContext::goto_restore(init_app_cx(i));
@@ -115,6 +116,32 @@ impl TaskManager {
             .find(|id| inner.tasks[*id].task_status == TaskStatus::Ready)
     }
 
+    /// Count one dispatch of `syscall_id` for the currently running task.
+    fn record_syscall(&self, syscall_id: usize) {
+        if syscall_id == 0 {
+            return;
+        }
+        let mut inner = self.inner.exclusive_access();
+        let current = inner.current_task;
+        let counts = &mut inner.tasks[current].syscall_counts;
+        if let Some(entry) = counts.iter_mut().find(|(id, _)| *id == syscall_id) {
+            entry.1 += 1;
+        } else if let Some(entry) = counts.iter_mut().find(|(id, _)| *id == 0) {
+            *entry = (syscall_id, 1);
+        }
+    }
+
+    /// Return how many times the currently running task dispatched `syscall_id`.
+    fn syscall_count(&self, syscall_id: usize) -> usize {
+        let inner = self.inner.exclusive_access();
+        let current = inner.current_task;
+        inner.tasks[current]
+            .syscall_counts
+            .iter()
+            .find(|(id, _)| *id == syscall_id)
+            .map_or(0, |(_, count)| *count)
+    }
+
     /// Switch current `Running` task to the task we have found,
     /// or there is no `Ready` task and we can exit with all applications completed
     fn run_next_task(&self) {
@@ -140,6 +167,16 @@ impl TaskManager {
 /// Run the first task in task list.
 pub fn run_first_task() {
     TASK_MANAGER.run_first_task();
+}
+
+/// Count one dispatch of `syscall_id` for the current task.
+pub fn record_syscall(syscall_id: usize) {
+    TASK_MANAGER.record_syscall(syscall_id);
+}
+
+/// Return the current task's dispatch count for `syscall_id`.
+pub fn current_syscall_count(syscall_id: usize) -> usize {
+    TASK_MANAGER.syscall_count(syscall_id)
 }
 
 /// Switch current `Running` task to the task we have found,
