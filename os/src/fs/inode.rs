@@ -4,10 +4,11 @@
 //!
 //! `UPSafeCell<OSInodeInner>` -> `OSInode`: for static `ROOT_INODE`,we
 //! need to wrap `OSInodeInner` into `UPSafeCell`
-use super::File;
+use super::{File, Stat, StatMode};
 use crate::drivers::BLOCK_DEVICE;
 use crate::mm::UserBuffer;
 use crate::sync::UPSafeCell;
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use bitflags::*;
@@ -31,6 +32,10 @@ pub struct OSInodeInner {
 impl OSInode {
     /// create a new inode in memory
     pub fn new(readable: bool, writable: bool, inode: Arc<Inode>) -> Self {
+        *OPEN_INODE_COUNTS
+            .exclusive_access()
+            .entry(inode.inode_id())
+            .or_insert(0) += 1;
         Self {
             readable,
             writable,
@@ -60,6 +65,33 @@ lazy_static! {
         let efs = EasyFileSystem::open(BLOCK_DEVICE.clone());
         Arc::new(EasyFileSystem::root_inode(&efs))
     };
+    /// Number of live kernel file objects currently referring to each inode.
+    static ref OPEN_INODE_COUNTS: UPSafeCell<BTreeMap<u32, usize>> =
+        unsafe { UPSafeCell::new(BTreeMap::new()) };
+}
+
+impl Drop for OSInode {
+    fn drop(&mut self) {
+        let inode = Arc::clone(&self.inner.exclusive_access().inode);
+        let id = inode.inode_id();
+        let last_handle = {
+            let mut counts = OPEN_INODE_COUNTS.exclusive_access();
+            if let Some(count) = counts.get_mut(&id) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(&id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if last_handle && inode.nlink() == 0 {
+            inode.reclaim();
+        }
+    }
 }
 
 /// List all apps in the root directory
@@ -125,6 +157,29 @@ pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     }
 }
 
+/// Create a hard link named `new_name` for the existing file `old_name`.
+pub fn link_file(old_name: &str, new_name: &str) -> bool {
+    ROOT_INODE.link(old_name, new_name)
+}
+
+/// Remove the directory entry `name`, reclaiming its inode if it is now unused.
+pub fn unlink_file(name: &str) -> bool {
+    if let Some((inode, remaining_links)) = ROOT_INODE.unlink(name) {
+        let still_open = OPEN_INODE_COUNTS
+            .exclusive_access()
+            .get(&inode.inode_id())
+            .copied()
+            .unwrap_or(0)
+            > 0;
+        if remaining_links == 0 && !still_open {
+            inode.reclaim();
+        }
+        true
+    } else {
+        false
+    }
+}
+
 impl File for OSInode {
     fn readable(&self) -> bool {
         self.readable
@@ -155,5 +210,20 @@ impl File for OSInode {
             total_write_size += write_size;
         }
         total_write_size
+    }
+    fn stat(&self) -> Option<Stat> {
+        let inner = self.inner.exclusive_access();
+        let inode = &inner.inode;
+        Some(Stat {
+            dev: 0,
+            ino: inode.inode_id() as u64,
+            mode: if inode.is_dir() {
+                StatMode::DIR
+            } else {
+                StatMode::FILE
+            },
+            nlink: inode.nlink(),
+            pad: [0; 7],
+        })
     }
 }

@@ -10,6 +10,7 @@ use spin::{Mutex, MutexGuard};
 pub struct Inode {
     block_id: usize,
     block_offset: usize,
+    inode_id: u32,
     fs: Arc<Mutex<EasyFileSystem>>,
     block_device: Arc<dyn BlockDevice>,
 }
@@ -19,12 +20,14 @@ impl Inode {
     pub fn new(
         block_id: u32,
         block_offset: usize,
+        inode_id: u32,
         fs: Arc<Mutex<EasyFileSystem>>,
         block_device: Arc<dyn BlockDevice>,
     ) -> Self {
         Self {
             block_id: block_id as usize,
             block_offset,
+            inode_id,
             fs,
             block_device,
         }
@@ -67,11 +70,24 @@ impl Inode {
                 Arc::new(Self::new(
                     block_id,
                     block_offset,
+                    inode_id,
                     self.fs.clone(),
                     self.block_device.clone(),
                 ))
             })
         })
+    }
+    /// Return the inode number of this inode.
+    pub fn inode_id(&self) -> u32 {
+        self.inode_id
+    }
+    /// Return the number of hard links currently referring to this inode.
+    pub fn nlink(&self) -> u32 {
+        self.read_disk_inode(|disk_inode| disk_inode.nlink)
+    }
+    /// Return whether this inode describes a directory.
+    pub fn is_dir(&self) -> bool {
+        self.read_disk_inode(|disk_inode| disk_inode.is_dir())
     }
     /// Increase the size of a disk inode
     fn increase_size(
@@ -133,11 +149,144 @@ impl Inode {
         Some(Arc::new(Self::new(
             block_id,
             block_offset,
+            new_inode_id,
             self.fs.clone(),
             self.block_device.clone(),
         )))
         // release efs lock automatically by compiler
     }
+    /// Add a directory entry `new_name` referring to the same inode as `old_name`.
+    ///
+    /// Returns false when either name is invalid, the source does not exist, the
+    /// destination already exists, or the source is a directory.
+    pub fn link(&self, old_name: &str, new_name: &str) -> bool {
+        if old_name.is_empty() || new_name.is_empty() || old_name == new_name {
+            return false;
+        }
+        let mut fs = self.fs.lock();
+        let old_inode_id = match self.read_disk_inode(|dir| self.find_inode_id(old_name, dir)) {
+            Some(id) => id,
+            None => return false,
+        };
+        if self
+            .read_disk_inode(|dir| self.find_inode_id(new_name, dir))
+            .is_some()
+        {
+            return false;
+        }
+        let (old_inode_block, old_inode_offset) = fs.get_disk_inode_pos(old_inode_id);
+        let linked = get_block_cache(old_inode_block as usize, Arc::clone(&self.block_device))
+            .lock()
+            .modify(old_inode_offset, |disk_inode: &mut DiskInode| {
+                if disk_inode.is_dir() {
+                    false
+                } else {
+                    disk_inode.nlink = disk_inode.nlink.saturating_add(1);
+                    true
+                }
+            });
+        if !linked {
+            return false;
+        }
+        self.modify_disk_inode(|dir_inode| {
+            let file_count = (dir_inode.size as usize) / DIRENT_SZ;
+            let new_size = ((file_count + 1) * DIRENT_SZ) as u32;
+            self.increase_size(new_size, dir_inode, &mut fs);
+            let dirent = DirEntry::new(new_name, old_inode_id);
+            dir_inode.write_at(
+                file_count * DIRENT_SZ,
+                dirent.as_bytes(),
+                &self.block_device,
+            );
+        });
+        block_cache_sync_all();
+        true
+    }
+
+    /// Remove the directory entry `name`.
+    ///
+    /// On success returns a handle to the target inode and its remaining link
+    /// count. The caller decides when an unlinked inode can be reclaimed: an
+    /// open file handle must keep its inode and data alive until it is closed.
+    pub fn unlink(&self, name: &str) -> Option<(Arc<Inode>, u32)> {
+        if name.is_empty() {
+            return None;
+        }
+        let fs = self.fs.lock();
+        let target_id = self.read_disk_inode(|dir| self.find_inode_id(name, dir))?;
+        let (target_block, target_offset) = fs.get_disk_inode_pos(target_id);
+        let is_directory = get_block_cache(target_block as usize, Arc::clone(&self.block_device))
+            .lock()
+            .read(target_offset, |disk_inode: &DiskInode| disk_inode.is_dir());
+        if is_directory {
+            return None;
+        }
+        let new_nlink = get_block_cache(target_block as usize, Arc::clone(&self.block_device))
+            .lock()
+            .modify(target_offset, |disk_inode: &mut DiskInode| {
+                disk_inode.nlink = disk_inode.nlink.saturating_sub(1);
+                disk_inode.nlink
+            });
+        let removed = self.modify_disk_inode(|dir_inode| {
+            let file_count = (dir_inode.size as usize) / DIRENT_SZ;
+            let mut dirent = DirEntry::empty();
+            for i in 0..file_count {
+                assert_eq!(
+                    dir_inode.read_at(
+                        i * DIRENT_SZ,
+                        dirent.as_bytes_mut(),
+                        &self.block_device,
+                    ),
+                    DIRENT_SZ
+                );
+                if dirent.name() == name && dirent.inode_id() == target_id {
+                    let empty = DirEntry::empty();
+                    dir_inode.write_at(
+                        i * DIRENT_SZ,
+                        empty.as_bytes(),
+                        &self.block_device,
+                    );
+                    return true;
+                }
+            }
+            false
+        });
+        if !removed {
+            return None;
+        }
+        block_cache_sync_all();
+        let inode = Arc::new(Self::new(
+            target_block,
+            target_offset,
+            target_id,
+            self.fs.clone(),
+            self.block_device.clone(),
+        ));
+        Some((inode, new_nlink))
+    }
+
+    /// Free this inode and its data blocks; it must have no links left.
+    pub fn reclaim(&self) {
+        let mut fs = self.fs.lock();
+        let mut data_blocks = Vec::new();
+        let mut cleared = false;
+        get_block_cache(self.block_id, Arc::clone(&self.block_device))
+            .lock()
+            .modify(self.block_offset, |disk_inode: &mut DiskInode| {
+                if disk_inode.nlink == 0 {
+                    data_blocks = disk_inode.clear_size(&self.block_device);
+                    cleared = true;
+                }
+            });
+        if cleared {
+            for block in data_blocks {
+                fs.dealloc_data(block);
+            }
+            fs.dealloc_inode(self.inode_id);
+            block_cache_sync_all();
+        }
+    }
+
     /// List inodes under current inode
     pub fn ls(&self) -> Vec<String> {
         let _fs = self.fs.lock();
@@ -150,7 +299,9 @@ impl Inode {
                     disk_inode.read_at(i * DIRENT_SZ, dirent.as_bytes_mut(), &self.block_device,),
                     DIRENT_SZ,
                 );
-                v.push(String::from(dirent.name()));
+                if !dirent.name().is_empty() {
+                    v.push(String::from(dirent.name()));
+                }
             }
             v
         })
