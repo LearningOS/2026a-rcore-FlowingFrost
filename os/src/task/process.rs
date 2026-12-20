@@ -2,7 +2,7 @@
 
 use super::id::RecycleAllocator;
 use super::manager::insert_into_pid2process;
-use super::TaskControlBlock;
+use super::{DeadlockDetector, TaskControlBlock};
 use super::{add_task, SignalFlags};
 use super::{pid_alloc, PidHandle};
 use crate::fs::{File, Stdin, Stdout};
@@ -49,6 +49,8 @@ pub struct ProcessControlBlockInner {
     pub semaphore_list: Vec<Option<Arc<Semaphore>>>,
     /// condvar list
     pub condvar_list: Vec<Option<Arc<Condvar>>>,
+    /// Optional deadlock-detection state and resource accounting.
+    pub deadlock: DeadlockDetector,
 }
 
 impl ProcessControlBlockInner {
@@ -81,6 +83,31 @@ impl ProcessControlBlockInner {
     /// get a task with tid in this process
     pub fn get_task(&self, tid: usize) -> Arc<TaskControlBlock> {
         self.tasks[tid].as_ref().unwrap().clone()
+    }
+    /// Check the wait-for chain starting from a requested mutex.
+    ///
+    /// If following owner -> waiting mutex eventually reaches the requesting
+    /// thread, that thread would wait on itself and must be rejected.
+    pub fn mutex_lock_would_deadlock(&self, tid: usize, mutex_id: usize) -> bool {
+        let mut seen = Vec::new();
+        let mut next_mutex = Some(mutex_id);
+        while let Some(id) = next_mutex {
+            if seen.contains(&id) {
+                return false;
+            }
+            seen.push(id);
+            let Some(mutex) = self.mutex_list.get(id).and_then(|item| item.as_ref()) else {
+                return false;
+            };
+            let Some(owner) = mutex.owner() else {
+                return false;
+            };
+            if owner == tid {
+                return true;
+            }
+            next_mutex = self.deadlock.mutex_waiting_on(owner);
+        }
+        false
     }
 }
 
@@ -119,6 +146,7 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
+                    deadlock: DeadlockDetector::new(),
                 })
             },
         });
@@ -245,6 +273,7 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
+                    deadlock: DeadlockDetector::new(),
                 })
             },
         });

@@ -10,6 +10,7 @@
 //! might not be what you expect.
 
 mod context;
+mod deadlock;
 mod id;
 mod manager;
 mod process;
@@ -30,6 +31,7 @@ use process::ProcessControlBlock;
 use switch::__switch;
 
 pub use context::TaskContext;
+pub use deadlock::DeadlockDetector;
 pub use id::{kstack_alloc, pid_alloc, KernelStack, PidHandle, IDLE_PID};
 pub use manager::{add_task, pid2process, remove_from_pid2process, remove_task, wakeup_task};
 pub use processor::{
@@ -87,6 +89,12 @@ pub fn exit_current_and_run_next(exit_code: i32) {
     // here we do not remove the thread since we are still using the kstack
     // it will be deallocated when sys_waittid is called
     drop(task_inner);
+    if tid != 0 {
+        process
+            .inner_exclusive_access()
+            .deadlock
+            .thread_exited(tid);
+    }
 
     // Move the task to stop-wait status, to avoid kernel stack from being freed
     if tid == 0 {
