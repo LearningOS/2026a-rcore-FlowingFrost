@@ -15,12 +15,13 @@ mod switch;
 mod task;
 
 use crate::loader::{get_app_data, get_num_app};
+use crate::mm::{MapPermission, VirtAddr};
 use crate::sync::UPSafeCell;
 use crate::trap::TrapContext;
 use alloc::vec::Vec;
 use lazy_static::*;
 use switch::__switch;
-pub use task::{TaskControlBlock, TaskStatus};
+pub use task::{TaskControlBlock, TaskStatus, SYSCALL_COUNT_CAP};
 
 pub use context::TaskContext;
 
@@ -126,6 +127,46 @@ impl TaskManager {
         inner.tasks[inner.current_task].get_trap_cx()
     }
 
+    /// Count one dispatch of `syscall_id` for the currently running task.
+    fn record_syscall(&self, syscall_id: usize) {
+        if syscall_id == 0 {
+            return;
+        }
+        let mut inner = self.inner.exclusive_access();
+        let current = inner.current_task;
+        let counts = &mut inner.tasks[current].syscall_counts;
+        if let Some(entry) = counts.iter_mut().find(|(id, _)| *id == syscall_id) {
+            entry.1 += 1;
+        } else if let Some(entry) = counts.iter_mut().find(|(id, _)| *id == 0) {
+            *entry = (syscall_id, 1);
+        }
+    }
+
+    /// Return how many times the currently running task dispatched `syscall_id`.
+    fn syscall_count(&self, syscall_id: usize) -> usize {
+        let inner = self.inner.exclusive_access();
+        let current = inner.current_task;
+        inner.tasks[current]
+            .syscall_counts
+            .iter()
+            .find(|(id, _)| *id == syscall_id)
+            .map_or(0, |(_, count)| *count)
+    }
+
+    /// Add an anonymous mapping to the current task's address space.
+    fn mmap_current(&self, start: VirtAddr, end: VirtAddr, permission: MapPermission) -> bool {
+        let mut inner = self.inner.exclusive_access();
+        let current = inner.current_task;
+        inner.tasks[current].memory_set.mmap(start, end, permission)
+    }
+
+    /// Remove an anonymous mapping from the current task's address space.
+    fn munmap_current(&self, start: VirtAddr, end: VirtAddr) -> bool {
+        let mut inner = self.inner.exclusive_access();
+        let current = inner.current_task;
+        inner.tasks[current].memory_set.munmap(start, end)
+    }
+
     /// Change the current 'Running' task's program break
     pub fn change_current_program_brk(&self, size: i32) -> Option<usize> {
         let mut inner = self.inner.exclusive_access();
@@ -196,6 +237,26 @@ pub fn current_user_token() -> usize {
 /// Get the current 'Running' task's trap contexts.
 pub fn current_trap_cx() -> &'static mut TrapContext {
     TASK_MANAGER.get_current_trap_cx()
+}
+
+/// Count one dispatch of `syscall_id` for the current task.
+pub fn record_syscall(syscall_id: usize) {
+    TASK_MANAGER.record_syscall(syscall_id);
+}
+
+/// Return the current task's dispatch count for `syscall_id`.
+pub fn current_syscall_count(syscall_id: usize) -> usize {
+    TASK_MANAGER.syscall_count(syscall_id)
+}
+
+/// Map an anonymous range in the current task's address space.
+pub fn mmap_current(start: VirtAddr, end: VirtAddr, permission: MapPermission) -> bool {
+    TASK_MANAGER.mmap_current(start, end, permission)
+}
+
+/// Unmap a range from the current task's address space.
+pub fn munmap_current(start: VirtAddr, end: VirtAddr) -> bool {
+    TASK_MANAGER.munmap_current(start, end)
 }
 
 /// Change the current 'Running' task's program break

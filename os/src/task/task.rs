@@ -6,6 +6,9 @@ use crate::mm::{
 };
 use crate::trap::{trap_handler, TrapContext};
 
+/// Maximum number of distinct syscall IDs tracked per task.
+pub const SYSCALL_COUNT_CAP: usize = 8;
+
 /// The task control block (TCB) of a task.
 pub struct TaskControlBlock {
     /// Save task context
@@ -28,6 +31,9 @@ pub struct TaskControlBlock {
 
     /// Program break
     pub program_brk: usize,
+
+    /// Sparse per-task table of `(syscall_id, dispatch_count)` pairs.
+    pub syscall_counts: [(usize, usize); SYSCALL_COUNT_CAP],
 }
 
 impl TaskControlBlock {
@@ -63,6 +69,7 @@ impl TaskControlBlock {
             base_size: user_sp,
             heap_bottom: user_sp,
             program_brk: user_sp,
+            syscall_counts: [(0, 0); SYSCALL_COUNT_CAP],
         };
         // prepare TrapContext in user space
         let trap_cx = task_control_block.get_trap_cx();
