@@ -1,14 +1,17 @@
 //! Process management syscalls
-//!
 use alloc::sync::Arc;
 
 use crate::{
+    config::PAGE_SIZE,
     fs::{open_file, OpenFlags},
-    mm::{translated_refmut, translated_str},
+    mm::{
+        translated_refmut, translated_str, MapPermission, PageTable, PTEFlags, VirtAddr,
+    },
     task::{
         add_task, current_task, current_user_token, exit_current_and_run_next,
         suspend_current_and_run_next,
     },
+    timer::get_time_us,
 };
 
 #[repr(C)]
@@ -18,14 +21,64 @@ pub struct TimeVal {
     pub usec: usize,
 }
 
+/// Highest invalid address boundary of the Sv39 lower (user) half.
+const USER_VA_LIMIT: usize = 1 << 38;
+
+/// Copy `data` into a user-accessible, writable virtual range.
+///
+/// Every page touched by the range is checked before any byte is written, so a
+/// failure is atomic. The range may span multiple pages.
+fn write_user_bytes(token: usize, dst: usize, data: &[u8]) -> bool {
+    let Some(end) = dst.checked_add(data.len()) else {
+        return false;
+    };
+    if end > USER_VA_LIMIT {
+        return false;
+    }
+    let page_table = PageTable::from_token(token);
+
+    // Validate every page before writing so a failure leaves user memory intact.
+    let mut checked = 0;
+    while checked < data.len() {
+        let addr = dst + checked;
+        let Some(pte) = page_table.translate(VirtAddr::from(addr).floor()) else {
+            return false;
+        };
+        let flags = pte.flags();
+        if !pte.is_valid()
+            || (flags & (PTEFlags::W | PTEFlags::U)) != (PTEFlags::W | PTEFlags::U)
+        {
+            return false;
+        }
+        let offset = addr & (PAGE_SIZE - 1);
+        checked += core::cmp::min(PAGE_SIZE - offset, data.len() - checked);
+    }
+
+    let mut written = 0;
+    while written < data.len() {
+        let addr = dst + written;
+        let pte = page_table
+            .translate(VirtAddr::from(addr).floor())
+            .expect("validated user page disappeared");
+        let offset = addr & (PAGE_SIZE - 1);
+        let len = core::cmp::min(PAGE_SIZE - offset, data.len() - written);
+        pte.ppn().get_bytes_array()[offset..offset + len]
+            .copy_from_slice(&data[written..written + len]);
+        written += len;
+    }
+    true
+}
+
+/// task exits and submit an exit code
 pub fn sys_exit(exit_code: i32) -> ! {
     trace!("kernel:pid[{}] sys_exit", current_task().unwrap().pid.0);
     exit_current_and_run_next(exit_code);
     panic!("Unreachable in sys_exit!");
 }
 
+/// current task gives up resources for other tasks
 pub fn sys_yield() -> isize {
-    //trace!("kernel: sys_yield");
+    trace!("kernel:pid[{}] sys_yield", current_task().unwrap().pid.0);
     suspend_current_and_run_next();
     0
 }
@@ -54,10 +107,9 @@ pub fn sys_exec(path: *const u8) -> isize {
     trace!("kernel:pid[{}] sys_exec", current_task().unwrap().pid.0);
     let token = current_user_token();
     let path = translated_str(token, path);
-    if let Some(app_inode) = open_file(path.as_str(), OpenFlags::RDONLY) {
-        let all_data = app_inode.read_all();
+    if let Some(data) = get_app_data_by_name(path.as_str()) {
         let task = current_task().unwrap();
-        task.exec(all_data.as_slice());
+        task.exec(data);
         0
     } else {
         -1
@@ -67,7 +119,7 @@ pub fn sys_exec(path: *const u8) -> isize {
 /// If there is not a child process whose pid is same as given, return -1.
 /// Else if there is a child process but it is still running, return -2.
 pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32) -> isize {
-    //trace!("kernel: sys_waitpid");
+    trace!("kernel::pid[{}] sys_waitpid [{}]", current_task().unwrap().pid.0, pid);
     let task = current_task().unwrap();
     // find a child process
 
@@ -102,33 +154,80 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32) -> isize {
     // ---- release current PCB automatically
 }
 
-/// YOUR JOB: get time with second and microsecond
-/// HINT: You might reimplement it with virtual memory management.
-/// HINT: What if [`TimeVal`] is splitted by two pages ?
-pub fn sys_get_time(_ts: *mut TimeVal, _tz: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_get_time NOT IMPLEMENTED",
-        current_task().unwrap().pid.0
-    );
-    -1
+/// Get the current time and write `TimeVal` into the user address space.
+///
+/// The destination is resolved through the current process page table for each
+/// page, so a `TimeVal` crossing a page boundary is handled as well.
+pub fn sys_get_time(ts: *mut TimeVal, _tz: usize) -> isize {
+    trace!("kernel:pid[{}] sys_get_time", current_task().unwrap().pid.0);
+    let us = get_time_us();
+    let tv = TimeVal {
+        sec: us / 1_000_000,
+        usec: us % 1_000_000,
+    };
+    let bytes = unsafe {
+        core::slice::from_raw_parts(
+            (&tv as *const TimeVal).cast::<u8>(),
+            core::mem::size_of::<TimeVal>(),
+        )
+    };
+    if write_user_bytes(current_user_token(), ts as usize, bytes) {
+        0
+    } else {
+        -1
+    }
 }
 
-/// YOUR JOB: Implement mmap.
-pub fn sys_mmap(_start: usize, _len: usize, _port: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_mmap NOT IMPLEMENTED",
-        current_task().unwrap().pid.0
+/// Map zero-filled anonymous memory at `[start, start + len)`.
+pub fn sys_mmap(start: usize, len: usize, prot: usize) -> isize {
+    trace!("kernel:pid[{}] sys_mmap", current_task().unwrap().pid.0);
+    if start % PAGE_SIZE != 0 || prot == 0 || (prot & !0x7) != 0 {
+        return -1;
+    }
+    let Some(end) = start.checked_add(len) else {
+        return -1;
+    };
+    if end > USER_VA_LIMIT {
+        return -1;
+    }
+    let Some(permission) = MapPermission::from_bits(((prot & 0x7) as u8) << 1) else {
+        return -1;
+    };
+    let task = current_task().unwrap();
+    let mapped = task.inner_exclusive_access().memory_set.mmap(
+        VirtAddr::from(start),
+        VirtAddr::from(end),
+        permission | MapPermission::U,
     );
-    -1
+    if mapped {
+        0
+    } else {
+        -1
+    }
 }
 
-/// YOUR JOB: Implement munmap.
-pub fn sys_munmap(_start: usize, _len: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_munmap NOT IMPLEMENTED",
-        current_task().unwrap().pid.0
-    );
-    -1
+/// Remove the mappings covering `[start, start + len)`.
+pub fn sys_munmap(start: usize, len: usize) -> isize {
+    trace!("kernel:pid[{}] sys_munmap", current_task().unwrap().pid.0);
+    if start % PAGE_SIZE != 0 {
+        return -1;
+    }
+    let Some(end) = start.checked_add(len) else {
+        return -1;
+    };
+    if end > USER_VA_LIMIT {
+        return -1;
+    }
+    let task = current_task().unwrap();
+    let unmapped = task
+        .inner_exclusive_access()
+        .memory_set
+        .munmap(VirtAddr::from(start), VirtAddr::from(end));
+    if unmapped {
+        0
+    } else {
+        -1
+    }
 }
 
 /// change data segment size
@@ -141,21 +240,33 @@ pub fn sys_sbrk(size: i32) -> isize {
     }
 }
 
-/// YOUR JOB: Implement spawn.
-/// HINT: fork + exec =/= spawn
-pub fn sys_spawn(_path: *const u8) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_spawn NOT IMPLEMENTED",
-        current_task().unwrap().pid.0
-    );
-    -1
+/// Create a child process which executes the named program in a fresh space.
+pub fn sys_spawn(path: *const u8) -> isize {
+    trace!("kernel:pid[{}] sys_spawn", current_task().unwrap().pid.0);
+    let token = current_user_token();
+    let path = translated_str(token, path);
+    if let Some(app_inode) = open_file(path.as_str(), OpenFlags::RDONLY) {
+        let all_data = app_inode.read_all();
+        let parent = current_task().unwrap();
+        let child = parent.spawn(all_data.as_slice());
+        let pid = child.getpid();
+        add_task(child);
+        pid as isize
+    } else {
+        -1
+    }
 }
 
-// YOUR JOB: Set task priority.
-pub fn sys_set_priority(_prio: isize) -> isize {
+/// Set the current process scheduling priority (must be at least 2).
+pub fn sys_set_priority(prio: isize) -> isize {
     trace!(
-        "kernel:pid[{}] sys_set_priority NOT IMPLEMENTED",
+        "kernel:pid[{}] sys_set_priority",
         current_task().unwrap().pid.0
     );
-    -1
+    if prio < 2 {
+        return -1;
+    }
+    let task = current_task().unwrap();
+    task.inner_exclusive_access().priority = prio;
+    prio
 }
